@@ -15,7 +15,7 @@ services:
       - --webui-port
       - "8080"
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8080"
 
   spark-worker-1:
     <<: *spark
@@ -81,12 +81,16 @@ services:
       - --port=8888
       - --no-browser
       - --ServerApp.root_dir=/workspace
-      - --IdentityProvider.token=urgencenet-local
+      - "--IdentityProvider.token="
+      - "--PasswordIdentityProvider.hashed_password="
     ports:
       - "127.0.0.1:8888:8888"
       - "127.0.0.1:4040:4040"
     volumes:
       - ./notebooks:/workspace
+      - ./graphx:/graphx
+      - ivy-cache:/home/spark/.ivy2
 
 volumes:
   minio-data:
+  ivy-cache:

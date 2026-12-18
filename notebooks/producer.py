@@ -103,12 +103,141 @@ def write_jsonl(path, rows):
         for row in rows:
             output.write(json.dumps(row, ensure_ascii=False) + "\n")
 
+def parse_event_time(event):
+    return datetime.strptime(event["event_time"], "%Y-%m-%dT%H:%M:%SZ")
+
+
+def replay_with_late_events(events, late_ratio, max_delay_minutes, rng):
+    """Rejoue les événements dans l'ordre de event_time, mais retient environ
+    late_ratio d'entre eux pour les émettre plus tard (retard de 1 à
+    max_delay_minutes en temps d'événement), comme une tablette de triage
+    hors réseau qui renvoie ses messages en différé."""
+    import heapq
+
+    delayed = []
+    sequence = 0
+
+    for event in events:
+        current = parse_event_time(event)
+
+        while delayed and delayed[0][0] <= current:
+            _, _, late_event, delay = heapq.heappop(delayed)
+            yield late_event, delay
+
+        if rng.random() < late_ratio:
+            delay = rng.randint(1, max_delay_minutes)
+            release = current + timedelta(minutes=delay)
+            heapq.heappush(delayed, (release, sequence, event, delay))
+            sequence += 1
+        else:
+            yield event, 0
+
+    while delayed:
+        _, _, late_event, delay = heapq.heappop(delayed)
+        yield late_event, delay
+
+
+def publish_history(rate, limit, late_ratio, max_delay_minutes, seed, topic):
+    from time import monotonic, sleep
+    from kafka import KafkaProducer
+
+    history_path = DATA_DIR / "urgences_history.jsonl"
+
+    if not history_path.is_file():
+        raise FileNotFoundError(
+            f"{history_path} est introuvable. Lance d'abord le mode file."
+        )
+
+    producer = KafkaProducer(
+        bootstrap_servers=["kafka:9092"],
+        acks="all",
+        enable_idempotence=True,
+        value_serializer=lambda event: json.dumps(
+            event, ensure_ascii=False
+        ).encode("utf-8"),
+    )
+
+    rng = random.Random(seed)
+    sent = 0
+    late_sent = 0
+    pending = []
+    start = monotonic()
+
+    def read_events():
+        with history_path.open(encoding="utf-8") as source:
+            for line in source:
+                yield json.loads(line)
+
+    try:
+        stream = replay_with_late_events(
+            read_events(), late_ratio, max_delay_minutes, rng
+        )
+        for event, delay in stream:
+            if limit is not None and sent >= limit:
+                break
+
+            wait = start + sent / rate - monotonic()
+            if wait > 0:
+                sleep(wait)
+
+            future = producer.send(
+                topic,
+                key=event["visit_id"].encode("utf-8"),
+                value=event,
+            )
+            pending.append(future)
+            sent += 1
+
+            if delay:
+                late_sent += 1
+                print(
+                    f"[RETARD] {event['visit_id']} {event['status']} "
+                    f"event_time={event['event_time']} émis avec "
+                    f"{delay} min de retard",
+                    flush=True,
+                )
+
+            if len(pending) == rate:
+                for message in pending:
+                    message.get(timeout=120)
+                pending.clear()
+                if sent % (rate * 30) == 0:
+                    print(f"{sent} événements envoyés", flush=True)
+
+        for message in pending:
+            message.get(timeout=120)
+    finally:
+        producer.close(timeout=30)
+
+    print(f"{sent} événements confirmés par Kafka sur le topic {topic}")
+    print(f"dont {late_sent} émis en retard ({late_sent / max(sent, 1):.1%})")
+
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["file"], required=True)
+    parser.add_argument("--mode", choices=["file", "kafka"], required=True)
     parser.add_argument("--n", type=int, default=50_000)
+    parser.add_argument("--rate", type=int, default=20)
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--late-ratio", type=float, default=0.05)
+    parser.add_argument("--max-delay", type=int, default=15,
+                        help="retard maximal en minutes (temps d'événement)")
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--topic", default="urgences")
     args = parser.parse_args()
+
+    if args.mode == "kafka":
+        if args.rate < 1:
+            parser.error("--rate doit être au moins égal à 1")
+        if args.limit is not None and args.limit < 1:
+            parser.error("--limit doit être au moins égal à 1")
+        if not 0 <= args.late_ratio < 1:
+            parser.error("--late-ratio doit être compris entre 0 et 1")
+        publish_history(
+            args.rate, args.limit, args.late_ratio, args.max_delay, args.seed,
+            args.topic,
+        )
+        return
 
     if args.n < 4:
         parser.error("--n doit être au moins égal à 4")
